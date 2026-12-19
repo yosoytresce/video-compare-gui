@@ -75,6 +75,15 @@ struct VideoCompareConfig {
   bool disable_auto_filters{false};
   bool start_in_subtraction_mode{false};
   bool start_in_fullscreen{false};
+  bool start_maximized{false};
+  // Show the properties of each video on its side.
+  bool show_side_panels{false};
+
+  // Look for content differences in the background and mark them in the bar.
+  bool find_differences{false};
+  // Also find the time offset between both videos and apply it.
+  bool auto_align{false};
+
   Display::AspectLockMode aspect_lock_mode{Display::AspectLockMode::Off};
   Display::AspectViewMode aspect_view_mode{Display::AspectViewMode::Stretch};
   ConversionSize conversion_size;

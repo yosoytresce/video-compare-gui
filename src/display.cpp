@@ -18,7 +18,9 @@
 #include "display_pixel_scale.h"
 #include "ffmpeg.h"
 #include "format_converter.h"
+#include "file_replace.h"
 #include "frame_metadata.h"
+#include "last_display.h"
 #include "png_saver.h"
 #include "progress_dots.h"
 #include "scope_window.h"
@@ -47,6 +49,7 @@ static const SDL_Color TARGET_COLOR = {200, 200, 140, 0};
 static const SDL_Color ZOOM_COLOR = {255, 165, 0, 0};
 static const SDL_Color PLAYBACK_SPEED_COLOR = {0, 192, 160, 0};
 static const SDL_Color BUFFER_COLOR = {160, 225, 192, 0};
+static const SDL_Color BETTER_COLOR = {110, 230, 120, 0};
 static const int BACKGROUND_ALPHA = 100;
 
 static const int MOUSE_WHEEL_SCROLL_STEPS_TO_DOUBLE = 12;
@@ -464,6 +467,7 @@ Display::Display(const int display_number,
 
 Display::~Display() {
   clear_hud_text_caches();
+  clear_side_panels();
   SDL_DestroyTexture(video_texture_linear_);
   SDL_DestroyTexture(video_texture_nn_);
   SDL_DestroyTexture(side_ui_[LEFT.as_simple_index()].text_texture);
@@ -898,6 +902,7 @@ void Display::rebuild_font_dependent_ui() {
   rebuild_side_ui_textures();
   rebuild_help_textures();
   metadata_dirty_ = true;
+  side_panels_dirty_ = true;
 }
 
 void Display::update_hud_text_layout() {
@@ -1632,6 +1637,265 @@ void Display::render_text(const int x, const int y, SDL_Texture* texture, const 
   }
 }
 
+static std::string format_difference_time(const double seconds) {
+  const int tenths = static_cast<int>(std::lround(std::max(0.0, seconds) * 10));
+  const int minutes = tenths / 600;
+  if (minutes >= 60) {
+    return string_sprintf("%d:%02d:%02d.%d", minutes / 60, minutes % 60, tenths / 10 % 60, tenths % 10);
+  }
+  return string_sprintf("%d:%02d.%d", minutes, tenths / 10 % 60, tenths % 10);
+}
+
+static std::string format_difference_range(const difference_analyzer::Range& range) {
+  return format_difference_time(range.start) + " - " + format_difference_time(range.end);
+}
+
+// A moment of the range that surely shows the difference: its limits fall
+// between two analyzed pictures.
+static double difference_jump_time(const difference_analyzer::Range& range) {
+  return std::min(range.start + 0.1, (range.start + range.end) / 2);
+}
+
+void Display::set_duration(const double duration) {
+  duration_ = duration;
+  input_received_ = true;
+}
+
+void Display::set_differences(std::vector<difference_analyzer::Range> differences, const double offset, const float progress, const bool finished) {
+  const bool same = differences.size() == differences_.size() && std::equal(differences.begin(), differences.end(), differences_.begin(), [](const difference_analyzer::Range& a, const difference_analyzer::Range& b) {
+                      return a.start == b.start && a.end == b.end;
+                    });
+  if (!same || offset != differences_offset_) {
+    // Redraw even when the video is paused.
+    input_received_ = true;
+  }
+  differences_enabled_ = true;
+  differences_ = std::move(differences);
+  differences_offset_ = offset;
+  differences_progress_ = progress;
+  differences_finished_ = finished;
+}
+
+std::string Display::describe_differences() const {
+  if (!differences_enabled_) {
+    return "Análisis de diferencias no disponible";
+  }
+  std::string text;
+  if (differences_.empty()) {
+    text = differences_finished_ ? "Sin diferencias de contenido" : "Sin diferencias por ahora";
+  } else if (differences_finished_ && differences_.size() == 1 && differences_[0].end - differences_[0].start > duration_ * 0.9) {
+    text = "Los videos son distintos en toda su duración";
+  } else {
+    text = string_sprintf(differences_.size() == 1 ? "%d diferencia" : "%d diferencias", static_cast<int>(differences_.size()));
+  }
+  if (!differences_finished_) {
+    text += string_sprintf(" (analizado %d%%)", static_cast<int>(differences_progress_ * 100));
+  }
+  return text;
+}
+
+void Display::jump_to_difference(const bool forward) {
+  if (differences_.empty() || duration_ <= 0) {
+    set_pending_message(describe_differences());
+    return;
+  }
+
+  const double position = previous_left_frame_pts_ * AV_TIME_TO_SEC;
+  const int count = static_cast<int>(differences_.size());
+  int target = -1;
+  if (forward) {
+    for (int i = 0; i < count && target < 0; ++i) {
+      target = difference_jump_time(differences_[i]) > position + 0.15 ? i : -1;
+    }
+  } else {
+    // A second of margin, to be able to go further back while playing.
+    for (int i = count - 1; i >= 0 && target < 0; --i) {
+      target = difference_jump_time(differences_[i]) < position - 1.0 ? i : -1;
+    }
+  }
+  if (target < 0) {
+    set_pending_message(std::string(forward ? "No hay más diferencias adelante" : "No hay más diferencias atrás") + (forward && !differences_finished_ ? string_sprintf(" (analizado %d%%)", static_cast<int>(differences_progress_ * 100)) : ""));
+    return;
+  }
+
+  seek_relative_ = static_cast<float>(difference_jump_time(differences_[target]) / duration_);
+  seek_from_start_ = true;
+  seek_exact_ = true;
+  set_pending_message(string_sprintf("Diferencia %d de %d: %s", target + 1, count, format_difference_range(differences_[target]).c_str()));
+}
+
+void Display::cycle_difference_sensitivity() {
+  using difference_analyzer::Sensitivity;
+  // The new marks, and the message about them, come with the next update.
+  difference_sensitivity_ = difference_sensitivity_ == Sensitivity::Low ? Sensitivity::Medium : (difference_sensitivity_ == Sensitivity::Medium ? Sensitivity::High : Sensitivity::Low);
+  if (!differences_enabled_) {
+    set_pending_message(describe_differences());
+  }
+}
+
+void Display::render_difference_marks() {
+  if (duration_ <= 0 || differences_.empty()) {
+    return;
+  }
+  const int height = std::max(3, static_cast<int>(std::round(drawable_to_window_height_factor_ * 8.0F)));
+  const int min_width = std::max(2, static_cast<int>(std::round(drawable_to_window_width_factor_ * 3.0F)));
+
+  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(renderer_, 255, 40, 40, 230);
+  for (const difference_analyzer::Range& range : differences_) {
+    const int begin = static_cast<int>(std::lround(range.start * drawable_width_ / duration_));
+    const int end = static_cast<int>(std::lround(range.end * drawable_width_ / duration_));
+    const int width = std::max(min_width, end - begin);
+    const int x = std::max(0, std::min(begin, drawable_width_ - width));
+    const SDL_Rect marks[2] = {{x, 0, width, height}, {x, drawable_height_ - height, width, height}};
+    SDL_RenderFillRects(renderer_, marks, 2);
+  }
+}
+
+void Display::set_side_panels(const bool visible, const bool can_replace) {
+  show_side_panels_ = visible;
+  can_replace_ = can_replace;
+  side_panels_dirty_ = true;
+  input_received_ = true;
+}
+
+void Display::clear_side_panels() {
+  for (SidePanel& panel : side_panels_) {
+    for (const SidePanel::Line& line : panel.lines) {
+      SDL_DestroyTexture(line.texture);
+    }
+    panel.lines.clear();
+    panel.button = {0, 0, 0, 0};
+  }
+  side_panels_dirty_ = true;
+}
+
+void Display::build_side_panels() {
+  clear_side_panels();
+
+  for (size_t i = 0; i < side_panels_.size(); ++i) {
+    const bool is_left_video = (i == 0) != swap_left_right_;
+    const VideoMetadata& own = is_left_video ? left_metadata_ : right_metadata_;
+    const VideoMetadata& other = is_left_video ? right_metadata_ : left_metadata_;
+
+    const auto add = [&](const std::string& text, const bool better) {
+      SDL_Surface* surface = check_sdl(TTF_RenderUTF8_Blended(small_font_, text.c_str(), better ? BETTER_COLOR : TEXT_COLOR), "side panel text");
+      side_panels_[i].lines.push_back({SDL_CreateTextureFromSurface(renderer_, surface), surface->w, surface->h});
+      SDL_FreeSurface(surface);
+    };
+    const VideoQuality& mine = own.quality;
+    const VideoQuality& theirs = other.quality;
+    const auto better = [](const double a, const double b) { return compare_quality_value(a, b) > 0; };
+    const bool same_resolution = compare_quality_value(mine.pixels, theirs.pixels) == 0;
+
+    // The line stays empty on the other side, which keeps both panels aligned.
+    const QualityVerdict verdict = compare_quality(mine, theirs);
+    add(verdict.winner > 0 ? std::string("MEJOR: ") + verdict.reason : (verdict.winner < 0 ? " " : "IGUALES"), verdict.winner > 0);
+
+    add("Resolución  " + own.get(MetadataProperties::RESOLUTION), better(mine.pixels, theirs.pixels));
+    add("Peso        " + own.get(MetadataProperties::FILE_SIZE), same_resolution && better(mine.file_size, theirs.file_size));
+    add("Bitrate     " + own.get(MetadataProperties::BIT_RATE), (same_resolution || own.codec_name == other.codec_name) && better(mine.bit_rate, theirs.bit_rate));
+    add("Cuadros     " + own.get(MetadataProperties::FRAME_RATE), better(mine.frame_rate, theirs.frame_rate));
+    add(string_sprintf("Color       %d bits%s", mine.bit_depth, mine.hdr ? " HDR" : ""), (mine.hdr && !theirs.hdr) || (mine.hdr == theirs.hdr && mine.bit_depth > theirs.bit_depth));
+    add("Códec       " + own.codec_name, false);
+    add("Duración    " + own.get(MetadataProperties::DURATION), false);
+    if (can_replace_) {
+      add("Reemplazar", false);
+    }
+  }
+  side_panels_swapped_ = swap_left_right_;
+  side_panels_dirty_ = false;
+}
+
+bool Display::is_mouse_over(const SDL_Rect& button) const {
+  const SDL_Point mouse{static_cast<int>(static_cast<float>(mouse_x_) * drawable_to_window_width_factor_), static_cast<int>(static_cast<float>(mouse_y_) * drawable_to_window_height_factor_)};
+  return SDL_PointInRect(&mouse, &button) == SDL_TRUE;
+}
+
+void Display::render_side_panels() {
+  for (SidePanel& panel : side_panels_) {
+    panel.button = {0, 0, 0, 0};
+  }
+  if (!show_side_panels_ || !show_hud_) {
+    return;
+  }
+  if (side_panels_dirty_ || side_panels_swapped_ != swap_left_right_) {
+    build_side_panels();
+  }
+
+  const int padding = double_border_extension_ * 2;
+  std::array<SDL_Rect, 2> areas;
+  for (size_t i = 0; i < side_panels_.size(); ++i) {
+    int width = 0;
+    int height = padding * 2;
+    for (const SidePanel::Line& line : side_panels_[i].lines) {
+      width = std::max(width, line.width);
+      height += line.height;
+    }
+    height += can_replace_ ? padding * 3 : 0;
+    width += padding * 2;
+
+    // Beyond the rows with the file name and the position.
+    const int rows_height = line1_y_ + 2 * (TTF_FontHeight(small_font_) + double_border_extension_ + 2) + border_extension_;
+    const bool at_bottom = mode_ == Mode::VStack && i == 1;
+    const bool at_right = mode_ != Mode::VStack && i == 1;
+    areas[i] = {at_right ? drawable_width_ - line1_y_ + border_extension_ - width : line1_y_ - border_extension_, at_bottom ? drawable_height_ - rows_height - height : rows_height, width, height};
+  }
+  // In a window too small for both panels they would only be in the way.
+  if (SDL_HasIntersection(&areas[0], &areas[1]) || std::max(areas[0].y + areas[0].h, areas[1].y + areas[1].h) > drawable_height_ || std::min(areas[0].y, areas[1].y) < 0) {
+    return;
+  }
+
+  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+  for (size_t i = 0; i < side_panels_.size(); ++i) {
+    if (!(i == 0 ? show_left_ : show_right_)) {
+      continue;
+    }
+    SidePanel& panel = side_panels_[i];
+    const SDL_Rect& area = areas[i];
+    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, BACKGROUND_ALPHA * 3 / 2);
+    SDL_RenderFillRect(renderer_, &area);
+
+    int y = area.y + padding;
+    for (size_t k = 0; k < panel.lines.size(); ++k) {
+      const SidePanel::Line& line = panel.lines[k];
+      SDL_Rect destination = {area.x + padding, y, line.width, line.height};
+      if (can_replace_ && k + 1 == panel.lines.size()) {
+        panel.button = {area.x + padding, y + padding, area.w - padding * 2, line.height + padding * 2};
+        const bool hovered = mouse_is_inside_window_ && is_mouse_over(panel.button);
+        SDL_SetRenderDrawColor(renderer_, hovered ? 70 : 45, hovered ? 130 : 95, hovered ? 220 : 170, 255);
+        SDL_RenderFillRect(renderer_, &panel.button);
+        destination.x = panel.button.x + (panel.button.w - line.width) / 2;
+        destination.y = panel.button.y + padding;
+      }
+      SDL_RenderCopy(renderer_, line.texture, nullptr, &destination);
+      y += line.height;
+    }
+  }
+}
+
+bool Display::handle_side_panel_click() {
+  for (size_t i = 0; i < side_panels_.size(); ++i) {
+    if (!is_mouse_over(side_panels_[i].button)) {
+      continue;
+    }
+    const bool is_left_video = (i == 0) != swap_left_right_;
+    const std::string& source = is_left_video ? left_file_name_ : right_file_name_;
+    const std::string& replaced = is_left_video ? right_file_name_ : left_file_name_;
+
+    const std::string text = "Se queda este video:\n" + source + "\n\nEste otro se va a la papelera de reciclaje:\n" + replaced + "\n\nEl que se queda se mueve y pasa a ser:\n" + file_replace::target_path(source, replaced);
+    const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancelar"}, {0, 1, "Reemplazar"}};
+    const SDL_MessageBoxData box = {SDL_MESSAGEBOX_WARNING, window_, i == 0 ? "Reemplazar el video derecho" : "Reemplazar el video izquierdo", text.c_str(), 2, buttons, nullptr};
+    int choice = 0;
+    if (SDL_ShowMessageBox(&box, &choice) == 0 && choice == 1) {
+      replace_request_ = {source, replaced};
+      quit_ = true;
+    }
+    return true;
+  }
+  return false;
+}
+
 void Display::render_progress_dots(const float position, const float progress, const bool is_top) {
   if (duration_ > 0) {
     const float dot_size = 2.f;
@@ -2140,12 +2404,14 @@ void Display::build_metadata_textures(const VideoMetadata& left_metadata, const 
 void Display::update_metadata(const VideoMetadata left_metadata, const VideoMetadata right_metadata) {
   left_metadata_ = left_metadata;
   right_metadata_ = right_metadata;
+  side_panels_dirty_ = true;
 
   metadata_dirty_ = true;
 }
 
 void Display::update_right_video(const std::string& right_file_name, const VideoMetadata right_metadata) {
   right_metadata_ = right_metadata;
+  side_panels_dirty_ = true;
   right_file_name_ = right_file_name;
 
   side_ui_[RIGHT.as_simple_index()].file_stem = strip_ffmpeg_patterns(get_file_stem(right_file_name));
@@ -2853,7 +3119,14 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
       // target seek position
       float target_position = static_cast<float>(mouse_x_) / static_cast<float>(window_width_) * duration_;
 
-      const std::string target_pos_str = format_position(target_position, true);
+      std::string target_pos_str = format_position(target_position, true);
+      const float mark_margin = 3.0F / static_cast<float>(window_width_) * duration_;
+      for (const difference_analyzer::Range& range : differences_) {
+        if (target_position >= range.start - mark_margin && target_position <= range.end + mark_margin) {
+          target_pos_str = string_sprintf("[%s] ", format_difference_range(range).c_str()) + target_pos_str;
+          break;
+        }
+      }
       const HudTextCache& target_pos_text = cached_hud_text(HudLabel::SeekTarget, target_pos_str, TARGET_COLOR);
       SDL_Texture* target_position_text_texture = target_pos_text.texture();
       const int target_position_text_width = target_pos_text.width();
@@ -2972,14 +3245,19 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     SDL_RenderCopy(renderer_, current_total_browsable_text_texture, nullptr, &text_rect);
 
     // display progress as dot lines
+    render_difference_marks();
     render_progress_dots(left_position, left_progress, true);
-    render_progress_dots(right_position, right_progress, false);
+    // The marks and the mouse use the left video's time, so an offset found by
+    // the analysis must not separate both bars.
+    render_progress_dots(std::max(0.0, right_position - differences_offset_), std::max(0.0, right_progress - differences_offset_), false);
   }
+
+  render_side_panels();
 
   // render (optional) message
   if (!pending_message_.empty()) {
     message_shown_at_ = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
-    text_surface = TTF_RenderText_Blended(big_font_, pending_message_.c_str(), TEXT_COLOR);
+    text_surface = TTF_RenderUTF8_Blended(big_font_, pending_message_.c_str(), TEXT_COLOR);
 
     if (message_texture_ != nullptr) {
       SDL_DestroyTexture(message_texture_);
@@ -3064,6 +3342,18 @@ void Display::notify_user(const std::string& message) {
   } else {
     set_pending_message(message);
   }
+}
+
+void Display::maximize_window() {
+  if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0) {
+    return;
+  }
+  SDL_MaximizeWindow(window_);
+  handle_window_resize(true, true);
+}
+
+void Display::remember_monitor() const {
+  last_display::remember(window_);
 }
 
 void Display::focus_main_window() {
@@ -3262,6 +3552,7 @@ void Display::update_playback_speed(const float playback_speed_level_delta) {
 void Display::begin_input_frame() {
   seek_relative_ = 0.0F;
   seek_from_start_ = false;
+  seek_exact_ = false;
   frame_buffer_offset_delta_ = 0;
   frame_navigation_delta_ = 0;
   keyframe_navigation_delta_ = 0;
@@ -3313,6 +3604,7 @@ void Display::handle_event(const SDL_Event& event) {
       metadata_textures_.clear();
       metadata_total_height_ = 0;
       metadata_dirty_ = true;
+      clear_side_panels();
       if (message_texture_ != nullptr) {
         SDL_DestroyTexture(message_texture_);
         message_texture_ = nullptr;
@@ -3405,6 +3697,8 @@ void Display::handle_event(const SDL_Event& event) {
         }
 
         selection_end_ = selection_start_;
+      } else if (event_.button.button == SDL_BUTTON_LEFT && handle_side_panel_click()) {
+        break;
       } else if (event_.button.button != SDL_BUTTON_RIGHT) {
         seek_relative_ = static_cast<float>(mouse_x_) / static_cast<float>(window_width_);
         seek_from_start_ = true;
@@ -3491,6 +3785,15 @@ void Display::handle_event(const SDL_Event& event) {
       switch (keycode) {
         case SDLK_h:
           show_help_ = !show_help_;
+          break;
+        case SDLK_n:
+          jump_to_difference(!is_shift_down);
+          break;
+        case SDLK_k:
+          show_side_panels_ = !show_side_panels_;
+          break;
+        case SDLK_g:
+          cycle_difference_sensitivity();
           break;
         case SDLK_ESCAPE:
           quit_ = true;

@@ -13,6 +13,7 @@
 #include <vector>
 #include "conversion_geometry.h"
 #include "core_types.h"
+#include "difference_analyzer.h"
 #include "font_selection.h"
 #include "hud_text_cache.h"
 #include "row_workers.h"
@@ -20,6 +21,7 @@
 #include "split_texture_upload_cache.h"
 #include "string_utils.h"
 #include "video_filter_state.h"
+#include "video_quality.h"
 extern "C" {
 #include <libavutil/frame.h>
 }
@@ -53,6 +55,10 @@ const size_t LONGEST = ConstexprStringUtils::longest_string_length<COUNT>(ALL);
 
 struct VideoMetadata {
   std::map<std::string, std::string> properties;
+
+  // What the side panels compare.
+  VideoQuality quality;
+  std::string codec_name;
 
   std::string get(const std::string& key, const std::string& default_value = "N/A") const {
     auto it = properties.find(key);
@@ -107,6 +113,14 @@ struct PendingCropRequest {
   bool apply_right{false};
   size_t right_target_index{0};
   bool swap_left_right{false};
+};
+
+// The user asked for the video "source" to take the place of "replaced".
+struct ReplaceRequest {
+  std::string source;
+  std::string replaced;
+
+  explicit operator bool() const { return !source.empty(); }
 };
 
 class Display {
@@ -179,7 +193,7 @@ class Display {
   const ConversionFit conversion_fit_;
   int video_width_;
   int video_height_;
-  const double duration_;
+  double duration_;
 
   // SDL renderer drawable dimensions in physical pixels.
   // Can differ from window_width_/window_height_ on high-DPI displays.
@@ -320,6 +334,42 @@ class Display {
 
   std::string pending_message_;
   std::chrono::milliseconds message_shown_at_;
+
+  bool differences_enabled_{false};
+  bool differences_finished_{false};
+  float differences_progress_{0.0F};
+  double differences_offset_{0.0};
+  std::vector<difference_analyzer::Range> differences_;
+  difference_analyzer::Sensitivity difference_sensitivity_{difference_analyzer::Sensitivity::Medium};
+  bool seek_exact_{false};
+
+  // Panel under each file name with the video's properties and a button.
+  struct SidePanel {
+    struct Line {
+      SDL_Texture* texture;
+      int width;
+      int height;
+    };
+    std::vector<Line> lines;
+    // In drawable pixels; empty while the button is not on screen.
+    SDL_Rect button{0, 0, 0, 0};
+  };
+  std::array<SidePanel, 2> side_panels_;
+  bool show_side_panels_{false};
+  bool can_replace_{false};
+  bool side_panels_dirty_{true};
+  bool side_panels_swapped_{false};
+  ReplaceRequest replace_request_;
+
+  void clear_side_panels();
+  void build_side_panels();
+  void render_side_panels();
+  bool is_mouse_over(const SDL_Rect& button) const;
+  bool handle_side_panel_click();
+
+  void jump_to_difference(bool forward);
+  void cycle_difference_sensitivity();
+  void render_difference_marks();
   SDL_Texture* message_texture_{nullptr};
   int message_width_;
   int message_height_;
@@ -514,11 +564,29 @@ class Display {
   // Set a pending message to be displayed
   void set_pending_message(const std::string& message);
 
+  // Differences between the videos, in seconds on the left video's timeline.
+  // "offset" is how much later the right video shows the same content.
+  void set_differences(std::vector<difference_analyzer::Range> differences, double offset, float progress, bool finished);
+  difference_analyzer::Sensitivity get_difference_sensitivity() const { return difference_sensitivity_; }
+  std::string describe_differences() const;
+  void set_duration(double duration);
+
+  // Panels with the properties of each video. With can_replace, each one has a
+  // button to replace the other video; once confirmed, the display quits.
+  void set_side_panels(bool visible, bool can_replace);
+  const ReplaceRequest& get_replace_request() const { return replace_request_; }
+
+  // Makes the next windows open on the monitor this one is on.
+  void remember_monitor() const;
+
   // Notify the user with a message
   void notify_user(const std::string& message);
 
   // Bring focus back to the main window (avoid scope windows stealing keyboard focus)
   void focus_main_window();
+
+  // Maximize the main window (keeps the title bar and its buttons visible)
+  void maximize_window();
 
   // Input model:
   // - The main loop centrally pumps SDL events (single SDL_PollEvent loop).
@@ -539,6 +607,8 @@ class Display {
   bool get_fast_input_alignment() const;
   bool get_swap_left_right() const;
   float get_seek_relative() const;
+  // The seek has to land on the requested time instead of a keyframe before it.
+  bool get_seek_exact() const { return seek_exact_; }
   bool get_seek_from_start() const;
   int get_frame_buffer_offset_delta() const;
   int get_frame_navigation_delta() const;

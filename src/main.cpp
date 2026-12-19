@@ -9,6 +9,8 @@
 #include <vector>
 #include "argagg.h"
 #include "controls.h"
+#include "file_replace.h"
+#include "launcher_window.h"
 #include "runtime_notes.h"
 #include "side_aware_logger.h"
 #include "string_utils.h"
@@ -45,6 +47,45 @@ char** get_argv(int* argc, char** argv) {
   return uargv;
 }
 
+// The Windows build is a GUI app, so no console window opens from Explorer.
+// True when there is no terminal to print to; errors then go to a message box.
+static bool g_no_console = false;
+
+static bool has_valid_std_handle(const DWORD which) {
+  const HANDLE handle = GetStdHandle(which);
+  return handle != nullptr && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+}
+
+// Started from a terminal: print to it. Output redirected to a file or pipe is
+// kept as it is.
+void attach_to_parent_console() {
+  const bool out_ok = has_valid_std_handle(STD_OUTPUT_HANDLE);
+  const bool err_ok = has_valid_std_handle(STD_ERROR_HANDLE);
+  if (out_ok && err_ok) {
+    return;
+  }
+  if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
+    g_no_console = !out_ok && !err_ok;
+    return;
+  }
+  if (!out_ok && freopen("CONOUT$", "w", stdout) != nullptr) {
+    std::cout.clear();
+  }
+  if (!err_ok && freopen("CONOUT$", "w", stderr) != nullptr) {
+    std::cerr.clear();
+  }
+}
+
+void show_error_message(const std::string& message) {
+  if (!g_no_console) {
+    return;
+  }
+  const int n = MultiByteToWideChar(CP_UTF8, 0, message.c_str(), -1, nullptr, 0);
+  std::wstring wide(static_cast<size_t>(n > 0 ? n : 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, message.c_str(), -1, &wide[0], n);
+  MessageBoxW(nullptr, wide.c_str(), L"video-compare", MB_OK | MB_ICONERROR);
+}
+
 void free_argv(int argc, char** argv) {
   for (int i = 0; i < argc; i++) {
     delete argv[i];
@@ -53,6 +94,10 @@ void free_argv(int argc, char** argv) {
 }
 #else
 #define UNUSED(x) (void)(x)
+
+void attach_to_parent_console() {}
+
+void show_error_message(const std::string&) {}
 
 char** get_argv(const int* argc, char** argv) {
   UNUSED(argc);
@@ -569,8 +614,34 @@ void apply_right_video_spec(InputVideo& video, const RightVideoSpec& spec, const
   }
 }
 
-int main(int argc, char** argv) {
-  char** argv_decoded = get_argv(&argc, argv);
+// When fewer than two input files were given (or clear_inputs is set), shows
+// the start-up window so the user can pick or drag & drop them. Returns false
+// if the user cancelled. The chosen paths are kept alive in storage, which
+// args.pos points into; picked_in_launcher tells whether the window was
+// used and display_number on which monitor it was.
+static bool pick_inputs_if_missing(argagg::parser_results& args, std::vector<std::string>& storage, const bool clear_inputs, const std::string& notice, bool& picked_in_launcher, int& display_number) {
+  if (clear_inputs) {
+    args.pos.clear();
+  }
+  if (args.pos.size() >= 2) {
+    return true;
+  }
+  const std::string initial_left = args.pos.empty() ? std::string{} : std::string{args.pos[0]};
+  const LauncherResult picked = run_launcher_window(initial_left, std::string{}, notice);
+  if (!picked.accepted) {
+    return false;
+  }
+  storage = {picked.left, picked.right};
+  args.pos = {storage[0].c_str(), storage[1].c_str()};
+  picked_in_launcher = true;
+  display_number = picked.display_number;
+  return true;
+}
+
+// Runs one comparison. With clear_inputs, the input files from the command
+// line are dropped so the start-up window opens empty. That window shows
+// "notice", which returns what there is to tell about this comparison.
+static int run_video_compare(int argc, char** argv, char** argv_decoded, const bool clear_inputs, std::string& notice, bool& picked_in_launcher) {
   int exit_code = 0;
 
 #if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 6, 102))
@@ -605,6 +676,7 @@ int main(int argc, char** argv) {
          {"auto-loop-mode", {"-a", "--auto-loop-mode"}, "auto-loop playback when buffer fills, 'off' for continuous streaming (default), 'on' for forward-only mode, 'pp' for ping-pong mode", 1},
          {"frame-buffer-size", {"-f", "--frame-buffer-size"}, "frame buffer size (e.g. 10, 70 or 150), default is 50", 1},
          {"time-shift", {"-t", "--time-shift"}, "shift the time stamps of the right video by a user-specified time offset, optionally with a multiplier (e.g. 0.150, -0.1, x1.04+0.1, x25.025/24-1:30.5)", 1},
+         {"find-differences", {"--find-differences"}, "align both videos in time (unless --time-shift is given) and mark the moments where their content differs in the progress bar; only with a single right video", 0},
          {"wheel-sensitivity", {"-s", "--wheel-sensitivity"}, "mouse wheel sensitivity (e.g. 0.5, -1 or 1.7), default is 1; negative values invert the input direction", 1},
          {"color-space", {"-C", "--color-space"}, "set the color space matrix, specified as [matrix] for the same on both sides, or [l-matrix?]:[r-matrix?] for different values (e.g. 'bt709' or 'bt2020nc:')", 1},
          {"color-range", {"-A", "--color-range"}, "set the color range, specified as [range] for the same on both sides, or [l-range?]:[r-range?] for different values (e.g. 'tv', ':pc' or 'pc:tv')", 1},
@@ -680,6 +752,9 @@ int main(int argc, char** argv) {
       std::cout << "Command line: " << format_command_line_for_log(merged_args) << std::endl;
     }
 
+    std::vector<std::string> launcher_files;
+    int launcher_display = 0;
+
     if (args["show-controls"]) {
       print_controls();
     } else if (args["version"]) {
@@ -694,13 +769,17 @@ int main(int argc, char** argv) {
       find_matching_video_decoders(args["find-decoders"]);
     } else if (args["find-hwaccels"]) {
       find_matching_hw_accels(args["find-hwaccels"]);
-    } else if (args["help"] || args.count() == 0) {
+    } else if (args["help"]) {
       std::ostringstream usage;
       usage << "video-compare " << VersionInfo::version << " " << VersionInfo::copyright << std::endl << std::endl;
       usage << "Usage: " << argv[0] << " [OPTIONS]... LEFT RIGHT [RIGHT2 RIGHT3 ...]" << std::endl << std::endl;
+      usage << "Without two input files, a start-up window opens where the videos can be picked or dragged in." << std::endl << std::endl;
       argagg::fmt_ostream fmt(std::cerr);
       fmt << usage.str() << argparser;
+    } else if (!pick_inputs_if_missing(args, launcher_files, clear_inputs, notice, picked_in_launcher, launcher_display)) {
+      // Start-up window closed without choosing videos.
     } else {
+      notice.clear();
       VideoCompareConfig config;
 
       if (args.pos.size() < 2) {
@@ -763,6 +842,23 @@ int main(int argc, char** argv) {
       config.start_in_subtraction_mode = args["subtraction-mode"];
       config.start_in_fullscreen = args["fullscreen"];
 
+      // Videos chosen in the start-up window: open a maximized window (title
+      // bar visible) and keep the video's own aspect ratio, so a narrow video
+      // is not stretched to the window's width. Explicit options still win.
+      if (picked_in_launcher) {
+        config.start_maximized = !config.start_in_fullscreen && !args["window-size"];
+        if (!args["window-size"]) {
+          config.fit_window_to_usable_bounds = true;
+        }
+        if (!args["aspect-view-mode"]) {
+          config.aspect_view_mode = Display::AspectViewMode::Original;
+        }
+      }
+      config.show_side_panels = picked_in_launcher;
+      config.find_differences = picked_in_launcher || args["find-differences"];
+      config.auto_align = config.find_differences && !args["time-shift"];
+
+      config.display_number = launcher_display;
       if (args["display-number"]) {
         const std::string display_number_arg = args["display-number"];
         if (!std::regex_match(display_number_arg, UNSIGNED_INTEGER_RE)) {
@@ -1055,12 +1151,46 @@ int main(int argc, char** argv) {
 
       maybe_log_runtime_note();
 
-      VideoCompare compare{config};
-      compare();
+      ReplaceRequest request;
+      {
+        VideoCompare compare{config};
+        compare();
+        request = compare.get_replace_request();
+        if (picked_in_launcher) {
+          compare.remember_monitor();
+        }
+      }
+      // The videos are closed now, so they can be moved.
+      if (request) {
+        notice = "Reemplazado: " + file_replace::replace(request.source, request.replaced);
+        std::cout << notice << std::endl;
+      }
     }
   } catch (const std::exception& e) {
     std::cerr << "Error: " << e.what() << std::endl;
+    show_error_message(std::string("Error: ") + e.what());
     exit_code = -1;
+  }
+
+  return exit_code;
+}
+
+int main(int argc, char** argv) {
+  attach_to_parent_console();
+  char** argv_decoded = get_argv(&argc, argv);
+
+  // Videos chosen in the start-up window: when the comparison window closes
+  // (or fails to open), go back to an empty start-up window.
+  bool clear_inputs = false;
+  std::string notice;
+  int exit_code = 0;
+  for (;;) {
+    bool picked_in_launcher = false;
+    exit_code = run_video_compare(argc, argv, argv_decoded, clear_inputs, notice, picked_in_launcher);
+    if (!picked_in_launcher) {
+      break;
+    }
+    clear_inputs = true;
   }
 
   free_argv(argc, argv_decoded);

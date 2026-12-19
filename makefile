@@ -63,6 +63,14 @@ else
   LDLIBS += -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample -lSDL2_ttf -lSDL2
 endif
 
+# The start-up window uses the native Windows open-file dialog.
+ifeq ($(EXE),.exe)
+  LDLIBS += -lcomdlg32
+  # Windows GUI app: no console window opens when started from Explorer.
+  # Output still reaches the terminal it is started from (see main.cpp).
+  APP_LDFLAGS = -mwindows
+endif
+
 src = $(wildcard src/*.cpp)
 obj = $(src:.cpp=.o)
 dep = $(obj:.o=.d)
@@ -71,7 +79,7 @@ target = video-compare$(EXE)
 all: $(target)
 
 $(target): $(obj)
-	$(CXX) -o $@ $^ $(LDLIBS)
+	$(CXX) -o $@ $^ $(LDLIBS) $(APP_LDFLAGS)
 
 -include $(dep)
 

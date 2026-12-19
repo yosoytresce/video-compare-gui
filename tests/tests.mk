@@ -53,6 +53,12 @@ tests/test_seek_decoder$(EXE): src/demuxer.o src/keyframe_index_probe.o src/keyf
 tests/test_seek_decoder$(EXE): TEST_LIBS = $(LDLIBS)
 
 
+tests/test_file_replace$(EXE): src/file_replace.o
+
+tests/test_difference_analyzer$(EXE): src/difference_analyzer.o src/demuxer.o src/keyframe_index_probe.o src/keyframe_navigation.o \
+	src/ffmpeg.o src/side_aware_logger.o src/core_types.o src/string_utils.o src/video_decoder.o src/duration_deriver.o
+tests/test_difference_analyzer$(EXE): TEST_LIBS = $(LDLIBS) -pthread
+
 tests/test_format_converter$(EXE): \
 	src/format_converter.o src/frame_metadata.o src/ffmpeg.o src/side_aware_logger.o src/core_types.o
 tests/test_format_converter$(EXE): TEST_LIBS = $(LDLIBS)

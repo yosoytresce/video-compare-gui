@@ -10,6 +10,7 @@
 #include <thread>
 #include "conversion_geometry.h"
 #include "ffmpeg.h"
+#include "file_replace.h"
 #include "frame_metadata.h"
 #include "keyframe_navigation.h"
 #include "playback_navigation.h"
@@ -325,6 +326,16 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
     metadata.set(MetadataProperties::HARDWARE_ACCELERATION, video_decoders_[side]->is_hw_accelerated() ? video_decoders_[side]->hw_accel_name() : "None");
     metadata.set(MetadataProperties::FILTERS, video_filterers_[side]->resolved_filter_description());
 
+    metadata.quality.pixels = static_cast<int64_t>(video_decoders_[side]->width()) * video_decoders_[side]->height();
+    metadata.quality.frame_rate = av_q2d(demuxers_[side]->guess_frame_rate());
+    metadata.quality.bit_rate = demuxers_[side]->bit_rate();
+    metadata.quality.file_size = demuxers_[side]->file_size();
+    metadata.codec_name = avcodec_get_name(video_decoders_[side]->codec_context()->codec_id);
+    const AVPixFmtDescriptor* pixel_format = av_pix_fmt_desc_get(video_decoders_[side]->pixel_format());
+    metadata.quality.bit_depth = pixel_format != nullptr ? pixel_format->comp[0].depth : 0;
+    const AVColorTransferCharacteristic transfer = video_decoders_[side]->color_trc();
+    metadata.quality.hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
+
     return metadata;
   };
 
@@ -344,9 +355,13 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   display_ = std::make_unique<Display>(config_.display_number, config_.display_mode, config_.verbose, config_.fit_window_to_usable_bounds, config_.high_dpi_allowed, config_.ui_scale, config_.font_selection, config_.aspect_lock_mode,
                                        config_.aspect_view_mode, config_.use_10_bpc, use_fast_input_alignment(config_), config_.bilinear_texture_filtering, config_.conversion_fit, config_.window_size, canvas_width_, canvas_height_,
                                        shortest_duration_, config_.wheel_sensitivity, config_.start_in_subtraction_mode, config_.start_in_fullscreen, config_.left.file_name, right_file_name);
+  if (config_.start_maximized) {
+    display_->maximize_window();
+  }
   display_->set_num_right_videos(right_video_info_.size());
   display_->set_active_right_index(active_right_index_);
   display_->update_metadata(left_video_metadata_, right_video_info_[active_right].metadata);
+  display_->set_side_panels(config_.show_side_panels, right_video_info_.size() == 1 && file_replace::can_replace(config_.left.file_name, right_file_name));
 
   scope_manager_ = std::make_unique<ScopeManager>(config.scopes, config.use_10_bpc, config.display_number);
 
@@ -357,6 +372,83 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
 
   // Display is constructed (SDL is initialized and the centered-message path is ready).
   maybe_show_first_launch_help_hint(*display_);
+
+  start_difference_analysis();
+}
+
+void VideoCompare::start_difference_analysis() {
+  const bool comparable = config_.right_videos.size() == 1 && av_cmp_q(time_shift_.multiplier, AVRational{1, 1}) == 0 && shortest_duration_ > 1.0;
+  if (!config_.find_differences || !comparable) {
+    return;
+  }
+
+  difference_offset_ = time_shift_offset_av_time_ * AV_TIME_TO_SEC;
+  difference_analyzer_ = std::make_unique<difference_analyzer::Analyzer>(config_.left.file_name, config_.right_videos[0].file_name, config_.auto_align, difference_offset_);
+  if (config_.auto_align) {
+    display_->set_pending_message("Buscando desfase...");
+  }
+}
+
+bool VideoCompare::update_difference_analysis() {
+  using difference_analyzer::Phase;
+
+  const bool sensitivity_changed = display_->get_difference_sensitivity() != difference_sensitivity_;
+  const auto now = std::chrono::steady_clock::now();
+  if (difference_analyzer_ == nullptr || (!sensitivity_changed && (differences_reported_ || now < next_difference_update_))) {
+    return false;
+  }
+  next_difference_update_ = now + std::chrono::milliseconds(250);
+
+  bool apply_offset = false;
+  difference_analyzer::Alignment alignment;
+  if (difference_analyzer_->consume_alignment(alignment)) {
+    if (!alignment.found) {
+      display_->set_pending_message("No se pudo detectar el desfase; se comparan desde el inicio");
+    } else if (alignment.offset == 0.0) {
+      display_->set_pending_message("Los videos ya coinciden, sin desfase");
+    } else {
+      const char* source = alignment.method == difference_analyzer::AlignmentMethod::Audio ? "por el audio" : "por la imagen";
+      display_->set_pending_message(string_sprintf("Desfase de %.2f s corregido (%s)", std::abs(alignment.offset), source));
+
+      difference_offset_ = alignment.offset;
+      time_shift_offset_av_time_ = std::llround(alignment.offset / AV_TIME_TO_SEC);
+      apply_offset = true;
+
+      // The comparison now ends where the first of the moved videos does.
+      const double left_end = demuxers_.at(LEFT)->duration() * AV_TIME_TO_SEC;
+      const double right_end = demuxers_.at(Side::Right(0))->duration() * AV_TIME_TO_SEC - alignment.offset;
+      if (std::min(left_end, right_end) > 0.0) {
+        shortest_duration_ = std::min(left_end, right_end);
+        display_->set_duration(shortest_duration_);
+      }
+    }
+  }
+
+  const difference_analyzer::Snapshot state = difference_analyzer_->snapshot();
+  if (state.phase == Phase::Failed) {
+    std::cerr << "Difference analysis failed: " << state.error << std::endl;
+    display_->set_pending_message("No se pudieron analizar las diferencias");
+    difference_analyzer_.reset();
+    return apply_offset;
+  }
+
+  const bool finished = state.phase == Phase::Finished;
+  if (state.phase != Phase::Aligning && (finished || sensitivity_changed || state.sample_count != difference_sample_count_)) {
+    difference_sample_count_ = state.sample_count;
+    display_->set_differences(difference_analyzer_->ranges(display_->get_difference_sensitivity()), difference_offset_, state.progress, finished);
+  }
+
+  if (sensitivity_changed) {
+    difference_sensitivity_ = display_->get_difference_sensitivity();
+    const char* const names[] = {"baja", "media", "alta"};
+    const std::string level = string_sprintf("Sensibilidad %s", names[static_cast<int>(difference_sensitivity_)]);
+    display_->set_pending_message(state.phase == Phase::Aligning ? level : level + ": " + display_->describe_differences());
+  } else if (finished && !differences_reported_) {
+    display_->set_pending_message(state.sample_count == 0 ? std::string("Los videos no coinciden en ningún momento") : display_->describe_differences());
+  }
+  differences_reported_ = finished;
+
+  return apply_offset;
 }
 
 void VideoCompare::recreate_format_converter_for_side(const Side& side, const int sws_flags) {
@@ -636,6 +728,14 @@ void VideoCompare::format_convert_video(const Side& side) {
     exception_holder_.store_current_exception();
     quit_all_queues();
   }
+}
+
+ReplaceRequest VideoCompare::get_replace_request() const {
+  return display_->get_replace_request();
+}
+
+void VideoCompare::remember_monitor() const {
+  display_->remember_monitor();
 }
 
 bool VideoCompare::keep_running() const {
@@ -1186,7 +1286,13 @@ void VideoCompare::compare() {
       bool skip_update = false;
 
       // handle pending crop request / crop copy / crop clear
-      const bool force_seek_current_position = handle_pending_crop_request(active_right) || handle_pending_crop_copy() || handle_pending_crop_clear();
+      const bool apply_detected_offset = update_difference_analysis();
+      if (apply_detected_offset) {
+        // Replaces what may have been shifted by hand meanwhile.
+        total_right_time_shifted = 0;
+        keyframe_navigation_.reset_session();
+      }
+      const bool force_seek_current_position = handle_pending_crop_request(active_right) || handle_pending_crop_copy() || handle_pending_crop_clear() || apply_detected_offset;
 
       const int shift_right_frames = display_->get_shift_right_frames();
 
@@ -1370,7 +1476,9 @@ void VideoCompare::compare() {
 
           if (side.is_right()) {
             const playback_seek::RightSeekTarget& right_target = seek_plan.rights[right_plan_index++];
-            const float right_seek_position = keyframe_backward_snap ? right_target.target_position + kKeyframeSnapBias : right_target.target_position;
+            // A negative time shift asks for times before the right video begins.
+            const float right_target_position = std::max(right_target.target_position, pair.second.start_time_);
+            const float right_seek_position = keyframe_backward_snap ? right_target.target_position + kKeyframeSnapBias : right_target_position;
             const bool right_seek_backward = seek_plan.backward || keyframe_backward_snap;
 
 #ifdef _DEBUG
@@ -1471,6 +1579,32 @@ void VideoCompare::compare() {
 
               right_state.effective_time_shift_ = static_right_time_shift;
               pop_and_reset(right_state, &right_state.effective_time_shift_);
+            }
+          }
+
+          // Seeks land on a keyframe, which can be seconds before the requested
+          // time. Take turns, since a full queue on one side may hold up the other.
+          if (display_->get_seek_exact() && !seek_failed) {
+            const int64_t target_pts = std::llround((seek_plan.left_target_position - left.start_time_) / AV_TIME_TO_SEC);
+            bool behind = true;
+
+            while (behind && keep_running()) {
+              behind = false;
+
+              for (auto& pair : side_states) {
+                SideState& side_state = pair.second;
+
+                if (side_state.frame_ == nullptr || side_state.pts_ + playback_timing::normalized_delta(side_state.delta_pts_) / 2 >= target_pts) {
+                  continue;
+                }
+
+                auto next_frame = decltype(side_state.frame_){};
+                if (converted_frame_queues_[side_state.side_]->pop(next_frame) && next_frame != nullptr) {
+                  side_state.frame_ = std::move(next_frame);
+                  side_state.pts_ = side_state.frame_->pts - (pair.first.is_right() ? side_state.effective_time_shift_ : 0);
+                  behind = true;
+                }
+              }
             }
           }
 

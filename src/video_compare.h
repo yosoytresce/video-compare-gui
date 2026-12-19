@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
@@ -11,6 +12,7 @@
 #include "config.h"
 #include "core_types.h"
 #include "demuxer.h"
+#include "difference_analyzer.h"
 #include "display.h"
 #include "format_converter.h"
 #include "frame_metadata.h"
@@ -128,6 +130,12 @@ class VideoCompare {
   ~VideoCompare();
   void operator()();
 
+  // What the user asked to replace, to be done once the files are closed.
+  ReplaceRequest get_replace_request() const;
+
+  // Makes the next windows open on the monitor this comparison is on.
+  void remember_monitor() const;
+
  private:
   void recreate_format_converter_for_side(const Side& side, const int sws_flags);
   void recreate_format_converters(const int sws_flags);
@@ -154,6 +162,11 @@ class VideoCompare {
   bool handle_pending_crop_request(const Side& active_right);
   bool handle_pending_crop_copy();
   bool handle_pending_crop_clear();
+
+  void start_difference_analysis();
+  // Passes new results to the display; true when a time offset has been found
+  // and has to be applied.
+  bool update_difference_analysis();
   bool push_crop_state_to_side(const Side& dest, const CropState& source);
   bool pop_crop_state_from_side(const Side& dest);
   bool undo_last_crop_operation();
@@ -213,7 +226,7 @@ class VideoCompare {
   const Display::Loop auto_loop_mode_;
   const size_t frame_buffer_size_;
   const TimeShiftConfig time_shift_;
-  const int64_t time_shift_offset_av_time_;
+  int64_t time_shift_offset_av_time_;
 
   std::map<Side, std::unique_ptr<Demuxer>> demuxers_;
   std::map<Side, std::unique_ptr<VideoDecoder>> video_decoders_;
@@ -242,6 +255,13 @@ class VideoCompare {
   VideoMetadata left_video_metadata_;
 
   std::map<Side, MediaFrameDetectionState> media_frame_detection_states_;
+
+  std::unique_ptr<difference_analyzer::Analyzer> difference_analyzer_;
+  double difference_offset_{0.0};
+  size_t difference_sample_count_{0};
+  bool differences_reported_{false};
+  difference_analyzer::Sensitivity difference_sensitivity_{difference_analyzer::Sensitivity::Medium};
+  std::chrono::steady_clock::time_point next_difference_update_{};
 
   std::unique_ptr<ScopeManager> scope_manager_;
   ScopeUpdateState scope_update_state_;

@@ -51,6 +51,26 @@ Download and extract the .zip-archive on your system, then run `video-compare.ex
 
 ## GUI Launchers
 
+### Built-in start-up window
+
+Starting `video-compare` without two input files (for example by double-clicking `video-compare.exe`) opens a small start-up window with a left and a right slot. Click a slot to choose a file with the system file dialog (Windows), or drag a video onto it; dropping two files at once fills both slots. When a drop leaves both slots filled (two files at once, or one after the other), the comparison starts right away. Copying the paths of two videos while the window is open (for example with **Copy as path** in Windows Explorer) starts the comparison too; use **Ctrl+V** for paths copied before. Press **Comparar** (or Enter) to start the comparison. Any other command-line options given are kept. Closing the comparison window returns to an empty start-up window, so another pair can be picked; close the start-up window to quit. Both windows open on the monitor where the last one was closed, also the next time the program starts. On Windows, `video-compare.exe` is a GUI app: no console window opens, output still goes to the terminal it is started from, and when there is no terminal errors are shown in a message box.
+
+Comparisons started from this window open maximized, with the video fitted to the screen at its own aspect ratio, and look for content differences as described below.
+
+They also show the properties of each video on its own side: resolution, frame rate, bit rate, codec, color depth, duration and size. The better values are shown in green, and the better video is marked with **MEJOR** and the reason: the higher resolution wins; at the same resolution the larger file wins; if the size is the same too, HDR, color depth, frame rate and bit rate decide, in that order. **K** hides and shows these panels.
+
+The **Reemplazar** button of a panel keeps that side's video and replaces the other one with it (Windows, local files). After a confirmation the comparison closes, the other video goes to the recycle bin, and the one kept is moved to its folder and takes its name. The file extension does not change, so replacing `movie.mp4` with an `.mkv` gives `movie.mkv`. Nothing is replaced if a step before that fails or another file already has that name.
+
+### Finding differences
+
+With `--find-differences` (always on for the start-up window) the two videos are analyzed in the background while they play:
+
+- If one video starts earlier or later than the other, the offset is found from the audio, or from the picture when there is no usable audio, and corrected. If there is no clear match nothing is shifted. An explicit `--time-shift` is used as given.
+- The moments where the content differs are marked in red in the progress bar. Resolution, bit rate, codec and frame rate differences are not marked. Hover a mark to see its time range.
+- **N** jumps to the next difference, **Shift+N** to the previous one, and **G** cycles the sensitivity.
+
+A single offset is applied to the whole video, so when a scene has been cut out or inserted in the middle, everything after it is marked. The analysis needs a single right video longer than a second and is not available with a time-shift multiplier.
+
 ### Windows
 
 [Video-Compare GUI](https://github.com/TetzkatLipHoka/VideoCompareGUI) provides a graphical frontend with `video-compare` bundled, so no separate installation is required. Other community options include integration with **Beyond Compare** or **Total Commander**; see the [discussion](https://github.com/pixop/video-compare/issues/81).
@@ -205,6 +225,7 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 
 - `H`: Toggle on-screen help text for controls
 - `V`: Toggle video info overlay
+- `K`: Toggle info panels with the button to replace the other video
 - `Space`: Toggle play/pause
 - `,`: Toggle bidirectional in-buffer loop/pause
 - `.`: Toggle forward-only in-buffer loop/pause
