@@ -2,6 +2,54 @@
 
 [![GitHub release](https://img.shields.io/github/release/pixop/video-compare?v=2)](https://github.com/pixop/video-compare/releases)
 
+## Qué cambia en esta versión
+
+*This fork adds a start-up window and other GUI features to [pixop/video-compare](https://github.com/pixop/video-compare). The original documentation, in English, continues [below](#about-video-compare).*
+
+El programa original se usa desde la consola. Esta versión está pensada para usarse con el ratón en Windows: abres el programa, sueltas dos videos y ves en qué se diferencian y cuál conviene conservar.
+
+![Comparación de dos versiones del mismo video, con las diferencias marcadas en rojo en la barra](docs/images/gui_diferencias.jpg)
+
+| | video-compare original | Esta versión |
+|---|---|---|
+| **Elegir los videos** | Escribiendo las rutas en la consola | Con un clic, arrastrándolos o copiando sus dos rutas |
+| **Al cerrar la comparación** | Termina el programa | Vuelve a la ventana de inicio, lista para otro par |
+| **Ventana** | Por defecto, del tamaño del video | Maximizada, sin deformar el video y en el último monitor que usaste |
+| **Videos desfasados** | Indicas el desfase a mano | Se alinean solos con el audio, o con la imagen si no hay audio |
+| **Encontrar diferencias** | Las buscas tú | Marcadas en rojo en la barra; con **N** saltas a la siguiente |
+| **Saber cuál es mejor** | Lo decides tú | Datos de cada video a su lado y la etiqueta **MEJOR** con el motivo |
+| **Quedarte con el mejor** | Mueves los archivos a mano | Botón **Reemplazar** |
+
+Las opciones de consola del original siguen disponibles.
+
+### Ventana de inicio
+
+![Ventana de inicio con un espacio para cada video](docs/images/gui_inicio.png)
+
+Si arrastras dos videos, o copias sus dos rutas con la ventana abierta, la comparación empieza sola.
+
+### Diferencias, aunque cambie la calidad
+
+Las marcas rojas señalan los momentos en que cambia el contenido, no la resolución, el peso ni el bitrate. En la primera captura, el video de la derecha es más pequeño, le faltan los primeros 1.5 segundos y tiene dos cambios: un letrero y, más adelante, otro color. El programa los alineó y marcó los dos cambios.
+
+Se aplica un solo desfase a todo el video. Si a uno le quitaron una escena de en medio, se marca todo lo que sigue.
+
+### Cuál es mejor, y reemplazar
+
+![Dos videos con la misma resolución; el de más peso aparece como MEJOR](docs/images/gui_mejor.jpg)
+
+Gana el de más resolución y, si es la misma, el que pesa más. Con **Reemplazar** se queda el video de ese lado: toma la carpeta y el nombre del otro, que se va a la papelera de reciclaje. Siempre pide confirmación antes.
+
+### Cómo obtenerla
+
+Por ahora hay que [compilarla](#build). Las descargas, los paquetes y las instrucciones de instalación de más abajo son del programa original y no incluyen estos cambios. **Reemplazar** y el selector de archivos solo funcionan en Windows.
+
+Más detalles, en inglés: [ventana de inicio](#built-in-start-up-window) y [búsqueda de diferencias](#finding-differences).
+
+<sub>Las capturas usan el tráiler de [Sintel](https://durian.blender.org/), © Blender Foundation, con licencia [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). Las copias de la derecha se recomprimieron para el ejemplo, y la primera se modificó a propósito.</sub>
+
+## About video-compare
+
 Split-screen video comparison tool written in C++14, utilizing FFmpeg libraries and SDL2. It provides
 interactive navigation and playback controls, along with various analysis tools and customizable display options.
 
